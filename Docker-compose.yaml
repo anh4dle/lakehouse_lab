@@ -278,7 +278,6 @@ services:
         s3.endpoint: http://minio:9000
         s3.path.style.access: true
     restart: always
-
   flink-taskmanager:
     image: flink:2.0.0-java17
     container_name: flink-taskmanager
@@ -372,9 +371,39 @@ services:
       trino:
         condition: service_started
     restart: always
-
+  openmetadata-server:
+    image: openmetadata/server:2.1.1
+    container_name: om_server
+    depends_on:
+      postgres:
+        condition: service_healthy
+      # opensearch:
+      #   condition: service_healthy
+    environment:
+      DB_DRIVER_CLASS: "org.postgresql.Driver"
+      DB_SCHEME: "postgresql"
+      DB_HOST: "postgres"
+      DB_PORT: "5432"
+      OM_DATABASE: "openmetadata_db"
+      DB_USER: "airflow"
+      DB_USER_PASSWORD: "airflow"
+      SEARCH_TYPE: "opensearch"
+      ELASTICSEARCH_HOST: "opensearch"
+      ELASTICSEARCH_PORT: "9200"
+      ELASTICSEARCH_SCHEME: "http"
+    ports:
+      - "8585:8585"
+    volumes:
+      - om_server_logs:/var/log/openmetadata
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8585/api/v1/system/version || exit 1"]
+      interval: 15s
+      timeout: 10s
+      retries: 20
+    restart: always
 volumes:
   postgres-db-volume:
   iceberg_catalog_data:
   minio_data:
   kafka_data:
+  om_server_logs:
