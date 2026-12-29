@@ -62,3 +62,13 @@ docker exec -it kafka /opt/kafka/bin/kafka-console-consumer.sh \
     "table.include.list": "public.sku_inventory"
   }
 }
+
+
+
+Step 4: Add Silver Referential Checks (Pre-Publish)
+• Left-anti checks: Validate foreign keys (such as fact_orders.customer_id against dim_customer.customer_id) as a dedicated Silver step, routing orphan keys to quarantine or a soft-alert sink rather than dropping them inside a schema normalizer.
+Step 5: Add a Post-Write Output DQ Gate (Bronze / Silver / Gold)
+Once the DataFrame is written (or staged), run assertions before promoting the snapshot or exposing it downstream:
+• Bronze: Assert non-zero ingested row count for the batch/partition.
+• Silver: Assert freshness (max(event_time) / max(_ingested_at) within SLA) and post-merge key uniqueness.
+• Gold: Assert grain uniqueness, partition/date/entity completeness, and reconciliation (row counts and SUM(amount) / COUNT(*) matching Silver within tolerance).

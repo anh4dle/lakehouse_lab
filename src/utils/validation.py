@@ -153,53 +153,69 @@ def handle_datatype_drift(df: DataFrame, contract: dict) -> DataFrame:
 
     # Rank integer types by width/capacity to evaluate drift safety
     INT_TYPE_RANK = {T.ByteType: 1, T.ShortType: 2, T.IntegerType: 3, T.LongType: 4}
-
     for col_name, col_config in schema_cols.items():
-        if col_name in df.columns:
-            incoming_type = df.schema[col_name].dataType
-            expected_type = col_config["dtype"]
+        if col_name not in df.columns:
+            continue
 
-            incoming_cls = type(incoming_type)
-            expected_cls = type(expected_type)
+        incoming_type = df.schema[col_name].dataType
+        expected_type = col_config["dtype"]
 
-            if incoming_cls != expected_cls:
-                # Scenario 1: Both are numeric integer types
-                if incoming_cls in INT_TYPE_RANK and expected_cls in INT_TYPE_RANK:
-                    # Safe Upcasting: Incoming data is wider than contract expected (e.g., Integer -> Long)
-                    if INT_TYPE_RANK[incoming_cls] > INT_TYPE_RANK[expected_cls]:
-                        logger.warning(
-                            f"⚠️ Safe data widening detected for column '{col_name}': "
-                            f"Incoming data is {incoming_cls.__name__} but schema contract expected {expected_cls.__name__}. "
-                            f"Proceeding with the wider type."
-                        )
-                        # No exception raised; we allow the wider incoming type to pass through
-                        continue
+        incoming_cls = type(incoming_type)
+        expected_cls = type(expected_type)
 
-                    # Dangerous Downcasting: Incoming data is narrower than contract or trying to force wide into narrow
-                    else:
-                        logger.error(
-                            f"❌ Dangerous data narrowing detected for column '{col_name}': "
-                            f"Cannot safely fit incoming {incoming_cls.__name__} into expected contract type {expected_cls.__name__}."
-                        )
-                        raise TypeError(
-                            f"Dangerous data drift on column '{col_name}': {incoming_cls.__name__} to {expected_cls.__name__}"
-                        )
+        if incoming_type == expected_type:
+            continue
 
-                # Scenario 2: Completely incompatible types (e.g., String vs Integer, Struct vs Array)
-                else:
-                    logger.error(
-                        f"❌ Incompatible datatype drift detected for column '{col_name}': "
-                        f"Incoming: {incoming_cls.__name__} but expected contract: {expected_cls.__name__}."
-                    )
-                    raise TypeError(
-                        f"Incompatible datatype drift on column '{col_name}'"
-                    )
+        if incoming_cls in INT_TYPE_RANK and expected_cls in INT_TYPE_RANK:
+            incoming_rank = INT_TYPE_RANK[incoming_cls]
+            expected_rank = INT_TYPE_RANK[expected_cls]
+            # Widening incoming
+            if incoming_rank < expected_rank:
+                logger.warning(
+                    "Safe widening detected for '%s': %s -> %s. "
+                    "Casting to contract type.",
+                    col_name,
+                    incoming_cls.__name__,
+                    expected_cls.__name__,
+                )
+
+                df = df.withColumn(
+                    col_name,
+                    F.col(col_name).cast(expected_type),
+                )
+
+            else:
+                # Unsafe narrowing: incoming type may contain values
+                # that cannot fit into the contract type.
+                logger.error(
+                    "Dangerous narrowing detected for '%s': %s -> %s",
+                    col_name,
+                    incoming_cls.__name__,
+                    expected_cls.__name__,
+                )
+
+                raise TypeError(
+                    f"Unsafe datatype drift on '{col_name}': "
+                    f"{incoming_cls.__name__} -> {expected_cls.__name__}"
+                )
+
+        else:
+            raise TypeError(
+                f"Incompatible datatype drift on '{col_name}': "
+                f"{incoming_type.simpleString()} -> "
+                f"{expected_type.simpleString()}"
+            )
 
     return df
 
 
 def handle_extra_cols(df: DataFrame, contract: dict) -> DataFrame:
-    """Handles extra columns based on strictness (Bronze retains, Silver/Gold prune)."""
+    """
+    Handles extra columns based on strictness (Bronze retains, Silver/Gold prune):
+    1. Get the list of column from contract
+    2. Find extra columns in DF that not in contract
+    3. If contract enforce strict schema then only select column appear in contract
+    """
     schema_cols = contract["columns"]
     contract_cols = list(schema_cols.keys())
     extra_cols = [c for c in df.columns if c not in contract_cols]
@@ -213,7 +229,12 @@ def handle_extra_cols(df: DataFrame, contract: dict) -> DataFrame:
 def validate_values_and_key_constraints(
     df: DataFrame, table_name: str
 ) -> tuple[DataFrame, DataFrame]:
-    """Evaluates row-level business rules and splits into clean and quarantine streams."""
+    """
+    Evaluates row-level business rules and splits into clean and quarantine streams:
+    1. Create a new column is_valid to separate valid and invalid rows.
+    2. Evaluate is_valid based on conditional statements created from business rules.
+    3. Split into clean and quarantine df and return.
+    """
     is_valid = F.lit(True)
     if "silver.fact_orders" in table_name:
         is_valid = (
@@ -225,8 +246,7 @@ def validate_values_and_key_constraints(
     elif "fact_customer_events" in table_name or "fact_orders_events" in table_name:
         is_valid = F.col("event_id").isNotNull() & F.col("event_time").isNotNull()
 
-    flagged_df = df.withColumn("_is_valid", is_valid)
-    flagged_df.persist(StorageLevel.MEMORY_AND_DISK)
+    flagged_df = df.withColumn("_is_valid", F.coalesce(is_valid, F.lit(False)))
 
     clean_df = flagged_df.filter(F.col("_is_valid") == True).drop("_is_valid")
     quarantine_df = flagged_df.filter(F.col("_is_valid") == False).drop("_is_valid")
@@ -244,7 +264,7 @@ def validate_and_split_dataframe(
     Validates schema using native PySpark definitions, handles missing/drifted columns,
     and splits into (clean_df, quarantine_df).
     """
-    if df is None or df.rdd.isEmpty():
+    if df is None:
         logger.info(
             "Empty dataframe passed to validate_and_split_dataframe for %s", table_name
         )
