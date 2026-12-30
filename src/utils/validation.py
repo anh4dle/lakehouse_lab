@@ -148,11 +148,9 @@ def handle_missing_columns(df: DataFrame, contract: dict) -> DataFrame:
 
 
 def handle_datatype_drift(df: DataFrame, contract: dict) -> DataFrame:
-    """Detects type mismatches against contract and handles safe widening vs dangerous drift."""
+    """Validates column types against the contract schema and raises on any mismatch."""
     schema_cols = contract["columns"]
 
-    # Rank integer types by width/capacity to evaluate drift safety
-    INT_TYPE_RANK = {T.ByteType: 1, T.ShortType: 2, T.IntegerType: 3, T.LongType: 4}
     for col_name, col_config in schema_cols.items():
         if col_name not in df.columns:
             continue
@@ -160,52 +158,17 @@ def handle_datatype_drift(df: DataFrame, contract: dict) -> DataFrame:
         incoming_type = df.schema[col_name].dataType
         expected_type = col_config["dtype"]
 
-        incoming_cls = type(incoming_type)
-        expected_cls = type(expected_type)
-
-        if incoming_type == expected_type:
-            continue
-
-        if incoming_cls in INT_TYPE_RANK and expected_cls in INT_TYPE_RANK:
-            incoming_rank = INT_TYPE_RANK[incoming_cls]
-            expected_rank = INT_TYPE_RANK[expected_cls]
-            # Widening incoming
-            if incoming_rank < expected_rank:
-                logger.warning(
-                    "Safe widening detected for '%s': %s -> %s. "
-                    "Casting to contract type.",
-                    col_name,
-                    incoming_cls.__name__,
-                    expected_cls.__name__,
-                )
-
-                df = df.withColumn(
-                    col_name,
-                    F.col(col_name).cast(expected_type),
-                )
-
-            else:
-                # Unsafe narrowing: incoming type may contain values
-                # that cannot fit into the contract type.
-                logger.error(
-                    "Dangerous narrowing detected for '%s': %s -> %s",
-                    col_name,
-                    incoming_cls.__name__,
-                    expected_cls.__name__,
-                )
-
-                raise TypeError(
-                    f"Unsafe datatype drift on '{col_name}': "
-                    f"{incoming_cls.__name__} -> {expected_cls.__name__}"
-                )
-
-        else:
-            raise TypeError(
-                f"Incompatible datatype drift on '{col_name}': "
-                f"{incoming_type.simpleString()} -> "
-                f"{expected_type.simpleString()}"
+        if incoming_type != expected_type:
+            logger.error(
+                "Datatype mismatch on '%s': %s -> %s",
+                col_name,
+                incoming_type.simpleString(),
+                expected_type.simpleString(),
             )
-
+            raise TypeError(
+                f"Datatype mismatch on '{col_name}': "
+                f"{incoming_type.simpleString()} -> {expected_type.simpleString()}"
+            )
     return df
 
 
@@ -226,35 +189,123 @@ def handle_extra_cols(df: DataFrame, contract: dict) -> DataFrame:
     return df.select(*contract_cols, *extra_cols)
 
 
+DEFAULT_MAX_LAG_SECONDS = 300  # 5 minutes
+
+
+def _lag_condition(df: DataFrame, max_lag_seconds: int | None):
+    """Returns (lag_seconds_col, is_timely_col) or (None, lit(True)) if not applicable."""
+    if max_lag_seconds is None:
+        return None, F.lit(True)
+    if "event_time" not in df.columns:
+        return None, F.lit(True)
+
+    ingested_ts = (
+        F.coalesce(F.col("_ingested_at"), F.current_timestamp())
+        if "_ingested_at" in df.columns
+        else F.current_timestamp()
+    )
+    lag_seconds = (
+        F.unix_timestamp(ingested_ts) - F.unix_timestamp(F.col("event_time"))
+    ).cast(LongType())
+
+    # True when event_time is present and within SLA (null event_time is handled by completeness)
+    is_timely = F.col("event_time").isNull() | (
+        lag_seconds <= F.lit(int(max_lag_seconds))
+    )
+    return lag_seconds, is_timely
+
+
 def validate_values_and_key_constraints(
-    df: DataFrame, table_name: str
+    df: DataFrame,
+    table_name: str,
+    max_lag_seconds: int | None = None,
 ) -> tuple[DataFrame, DataFrame]:
     """
-    Evaluates row-level business rules and splits into clean and quarantine streams:
-    1. Create a new column is_valid to separate valid and invalid rows.
-    2. Evaluate is_valid based on conditional statements created from business rules.
-    3. Split into clean and quarantine df and return.
+    Evaluates row-level business rules and ingestion lag, returning:
+    - clean_df: original contract columns for valid, timely rows
+    - quarantine_df: invalid or late rows with `dq_reasons` and `lag_seconds`
     """
-    is_valid = F.lit(True)
+    contract = get_contract(table_name)
+    effective_lag_limit = (
+        max_lag_seconds
+        if max_lag_seconds is not None
+        else contract.get("max_lag_seconds", DEFAULT_MAX_LAG_SECONDS)
+    )
+
     if "silver.fact_orders" in table_name:
-        is_valid = (
+        rule_ok = (
             F.col("customer_id").isNotNull()
             & F.col("order_id").isNotNull()
-            & (F.col("amount") >= 0.0)
-            & (F.col("items") >= 0.0)
+            & (F.col("amount") >= F.lit(0))
+            & (F.col("items") >= F.lit(0))
         )
     elif "fact_customer_events" in table_name or "fact_orders_events" in table_name:
-        is_valid = F.col("event_id").isNotNull() & F.col("event_time").isNotNull()
+        rule_ok = F.col("event_id").isNotNull() & F.col("event_time").isNotNull()
+    else:
+        rule_ok = F.lit(True)
 
-    flagged_df = df.withColumn("_is_valid", F.coalesce(is_valid, F.lit(False)))
+    rule_ok = F.coalesce(rule_ok, F.lit(False))
+    lag_seconds_col, timely_ok = _lag_condition(df, effective_lag_limit)
+    timely_ok = F.coalesce(timely_ok, F.lit(False))
 
-    clean_df = flagged_df.filter(F.col("_is_valid") == True).drop("_is_valid")
-    quarantine_df = flagged_df.filter(F.col("_is_valid") == False).drop("_is_valid")
+    reasons = [
+        F.when(~rule_ok, F.lit("BUSINESS_RULE_FAILED")),
+        F.when(~timely_ok, F.lit("TIMELINESS_LATE_INGESTION")),
+    ]
+
+    annotated = df.withColumn("_dq_reasons", F.array_compact(F.array(*reasons)))
+    if lag_seconds_col is not None:
+        annotated = annotated.withColumn("_lag_seconds", lag_seconds_col)
+    else:
+        annotated = annotated.withColumn("_lag_seconds", F.lit(None).cast(LongType()))
+
+    clean_df = annotated.filter(F.size("_dq_reasons") == 0).drop(
+        "_dq_reasons", "_lag_seconds"
+    )
+
+    quarantine_df = (
+        annotated.filter(F.size("_dq_reasons") > 0)
+        .withColumnRenamed("_dq_reasons", "dq_reasons")
+        .withColumnRenamed("_lag_seconds", "lag_seconds")
+    )
 
     logger.info(
-        "Flag and Split validation completed successfully for table %s.", table_name
+        "Flag and Split validation completed for %s (max_lag_seconds=%s).",
+        table_name,
+        effective_lag_limit,
     )
     return clean_df, quarantine_df
+
+
+# def validate_values_and_key_constraints(
+#     df: DataFrame, table_name: str
+# ) -> tuple[DataFrame, DataFrame]:
+#     """
+#     Evaluates row-level business rules and splits into clean and quarantine streams:
+#     1. Create a new column is_valid to separate valid and invalid rows.
+#     2. Evaluate is_valid based on conditional statements created from business rules.
+#     3. Split into clean and quarantine df and return.
+#     """
+#     is_valid = F.lit(True)
+#     if "silver.fact_orders" in table_name:
+#         is_valid = (
+#             F.col("customer_id").isNotNull()
+#             & F.col("order_id").isNotNull()
+#             & (F.col("amount") >= 0.0)
+#             & (F.col("items") >= 0.0)
+#         )
+#     elif "fact_customer_events" in table_name or "fact_orders_events" in table_name:
+#         is_valid = F.col("event_id").isNotNull() & F.col("event_time").isNotNull()
+
+#     flagged_df = df.withColumn("_is_valid", F.coalesce(is_valid, F.lit(False)))
+
+#     clean_df = flagged_df.filter(F.col("_is_valid") == True).drop("_is_valid")
+#     quarantine_df = flagged_df.filter(F.col("_is_valid") == False).drop("_is_valid")
+
+#     logger.info(
+#         "Flag and Split validation completed successfully for table %s.", table_name
+#     )
+#     return clean_df, quarantine_df
 
 
 def validate_and_split_dataframe(
