@@ -1,0 +1,121 @@
+version: 2
+
+sources:
+  - name: gold
+    database: iceberg
+    schema: gold
+    description: "Aggregated business metric Iceberg tables materialized by Spark gold_pipeline.py"
+    loaded_at_field: _ingested_at
+    freshness:
+      warn_after: { count: 24, period: hour }
+      error_after: { count: 48, period: hour }
+
+    tables:
+      - name: daily_orders_by_country
+        description: "Daily order metrics aggregated by (report_date, country)."
+        data_tests:
+          - dbt_utils.unique_combination_of_columns:
+              name: gold_daily_orders_by_country_composite_pk_unique
+              combination_of_columns:
+                - report_date
+                - country
+              config:
+                severity: error
+                store_failures: true
+                tags: [gold, uniqueness, composite_key, dag_gate]
+
+        columns:
+          - name: report_date
+            description: "UTC calendar date (Iceberg partition column)."
+            data_tests:
+              - not_null:
+                  name: gold_daily_orders_report_date_not_null
+                  config:
+                    severity: error
+                    store_failures: true
+                    tags: [gold, completeness, dag_gate]
+
+          - name: country
+            description: "Customer country code at latest Silver event."
+            data_tests:
+              - not_null:
+                  name: gold_daily_orders_country_not_null
+                  config:
+                    severity: error
+                    store_failures: true
+                    tags: [gold, completeness, dag_gate]
+              - accepted_values:
+                  name: gold_daily_orders_country_accepted_values
+                  values: ["VN", "US", "SG", "JP", "KR"]
+                  config:
+                    severity: error
+                    store_failures: true
+                    tags: [gold, validity, dag_gate]
+
+          - name: order_count
+            description: "Count of orders for the (report_date, country) grain."
+            data_tests:
+              - not_null:
+                  name: gold_daily_orders_order_count_not_null
+                  config:
+                    severity: error
+                    store_failures: true
+                    tags: [gold, completeness, financial, dag_gate]
+              - value_in_range:
+                  name: gold_daily_orders_order_count_positive
+                  min_value: 1
+                  config:
+                    severity: error
+                    store_failures: true
+                    tags: [gold, validity, financial, dag_gate]
+
+          - name: total_amount
+            description: "Gross order revenue in DECIMAL(18,2)."
+            data_tests:
+              - not_null:
+                  name: gold_daily_orders_total_amount_not_null
+                  config:
+                    severity: error
+                    store_failures: true
+                    tags: [gold, completeness, financial, dag_gate]
+              - value_in_range:
+                  name: gold_daily_orders_total_amount_non_negative
+                  min_value: 0
+                  config:
+                    severity: error
+                    store_failures: true
+                    tags: [gold, validity, financial, dag_gate]
+
+          - name: avg_order_value
+            description: "Average order value (total_amount / order_count) in DECIMAL(18,2)."
+            data_tests:
+              - not_null:
+                  name: gold_daily_orders_aov_not_null
+                  config:
+                    severity: error
+                    store_failures: true
+                    tags: [gold, completeness, financial, dag_gate]
+              - value_in_range:
+                  name: gold_daily_orders_aov_non_negative
+                  min_value: 0
+                  config:
+                    severity: error
+                    store_failures: true
+                    tags: [gold, validity, financial, dag_gate]
+
+          - name: distinct_customers
+            description: "Count of distinct customers placing orders."
+            data_tests:
+              - not_null:
+                  name: gold_daily_orders_distinct_customers_not_null
+                  config:
+                    severity: error
+                    store_failures: true
+                    tags: [gold, completeness, financial, dag_gate]
+              - value_in_range:
+                  name: gold_daily_orders_distinct_customers_positive
+                  min_value: 1
+                  config:
+                    severity: error
+                    store_failures: true
+                    tags: [gold, validity, financial, dag_gate]

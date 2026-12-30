@@ -1,0 +1,37 @@
+name: lakehouse_dq
+version: 1.0.0
+config-version: 2
+
+require-dbt-version: [">=1.8.0", "<2.0.0"]
+
+profile: lakehouse_dq
+
+model-paths: ["models"]
+analysis-paths: ["analyses"]
+test-paths: ["tests"]
+seed-paths: ["seeds"]
+macro-paths: ["macros"]
+snapshot-paths: ["snapshots"]
+
+clean-targets:
+  - target
+  - dbt_packages
+
+vars:
+  # Optional partition-pruning window (YYYY-MM-DD). Leave null for full-table checks.
+  start_date: null
+  end_date: null
+  # Reconciliation tolerances
+  amount_tolerance: 0.01       # Max allowed ABS(gold_amount - silver_amount) for DECIMAL rounding
+  count_tolerance: 0           # Max allowed ABS(gold_count - silver_count)
+  # Schema evolution cutover matching src/pipelines/mock_data_generator_v2.py
+  schema_evolution_date: "2026-05-10"
+  # Warn threshold for DLQ count in the inspected window
+  dlq_warn_threshold: 0
+
+data_tests:
+  lakehouse_dq:
+    +store_failures: true
+    +store_failures_as: table
+    +schema: dq_failures
+    +severity: error

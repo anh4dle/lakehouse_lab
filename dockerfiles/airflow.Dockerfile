@@ -31,8 +31,18 @@ ENV PATH="${SPARK_HOME}/bin:${PATH}"
 # Copy requirements.txt with proper ownership for the airflow user
 COPY --chown=airflow:root requirements.txt /requirements.txt
 
+# Prepare isolated virtualenv directory for dbt-trino (owned by airflow user)
+RUN mkdir -p /opt/dbt_venv && chown -R airflow:root /opt/dbt_venv
+
 USER airflow
 
 # Upgrade pip and install all dependencies from the requirements file
 RUN pip install --no-cache-dir --upgrade pip \
     && pip install --no-cache-dir apache-airflow-providers-apache-spark -r /requirements.txt
+
+# Install dbt-core and dbt-trino in an isolated venv to avoid Airflow dependency conflicts
+RUN python3 -m venv /opt/dbt_venv \
+    && /opt/dbt_venv/bin/pip install --no-cache-dir --upgrade pip \
+    && /opt/dbt_venv/bin/pip install --no-cache-dir \
+        "dbt-core>=1.8.0,<1.10.0" \
+        "dbt-trino>=1.8.0,<1.10.0"

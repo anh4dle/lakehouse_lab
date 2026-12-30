@@ -34,6 +34,7 @@ x-airflow-common:
     - ./feature_repo:/opt/airflow/dags/feature_repo
     - ./src.zip:/opt/airflow/src.zip
     - ./jars:/opt/spark/extra_jars
+    - ./dbt_project:/opt/airflow/dbt_project
   user: "${AIRFLOW_UID:-50000}:0"
   depends_on:
     &airflow-common-depends-on

@@ -1,0 +1,240 @@
+version: 2
+
+sources:
+  - name: silver
+    database: iceberg
+    schema: silver
+    description: "Cleaned, flattened Iceberg tables materialized by Spark silver_pipeline.py"
+    loaded_at_field: _ingested_at
+    freshness:
+      warn_after: { count: 24, period: hour }
+      error_after: { count: 48, period: hour }
+
+    tables:
+      - name: dim_customer
+        description: "Customer event dimension table (PK: event_id; deduplicated by latest event_time per customer_id in Gold)."
+        columns:
+          - name: event_id
+            description: "Unique customer event identifier."
+            data_tests:
+              - not_null:
+                  name: silver_dim_customer_event_id_not_null
+                  config:
+                    severity: error
+                    store_failures: true
+                    tags: [silver, completeness, dag_gate]
+              - unique:
+                  name: silver_dim_customer_event_id_unique
+                  config:
+                    severity: error
+                    store_failures: true
+                    tags: [silver, uniqueness, dag_gate]
+
+          - name: event_time
+            description: "Event timestamp (Iceberg day partition column)."
+            data_tests:
+              - not_null:
+                  name: silver_dim_customer_event_time_not_null
+                  config:
+                    severity: error
+                    store_failures: true
+                    tags: [silver, completeness, dag_gate]
+
+          - name: customer_id
+            description: "Business key for customer. Multiple events per customer are allowed (warn on duplicates)."
+            data_tests:
+              - not_null:
+                  name: silver_dim_customer_customer_id_not_null
+                  config:
+                    severity: error
+                    store_failures: true
+                    tags: [silver, completeness, dag_gate]
+              - unique:
+                  name: silver_dim_customer_customer_id_unique_warn
+                  config:
+                    severity: warn
+                    store_failures: true
+                    tags: [silver, uniqueness]
+
+          - name: country
+            description: "ISO country code."
+            data_tests:
+              - not_null:
+                  name: silver_dim_customer_country_not_null
+                  config:
+                    severity: error
+                    store_failures: true
+                    tags: [silver, completeness, dag_gate]
+              - accepted_values:
+                  name: silver_dim_customer_country_accepted_values
+                  values: ["VN", "US", "SG", "JP", "KR"]
+                  config:
+                    severity: error
+                    store_failures: true
+                    tags: [silver, validity, dag_gate]
+
+          - name: tier
+            description: "Customer tier introduced via schema evolution on 2026-05-10."
+            data_tests:
+              - not_null:
+                  name: silver_dim_customer_tier_not_null_post_evolution
+                  config:
+                    severity: warn
+                    store_failures: true
+                    where: "event_time >= TIMESTAMP '{{ var('schema_evolution_date') }} 00:00:00'"
+                    tags: [silver, completeness, schema_evolution]
+              - accepted_values:
+                  name: silver_dim_customer_tier_accepted_values
+                  values: ["FREE", "PREMIUM", "VIP"]
+                  config:
+                    severity: error
+                    store_failures: true
+                    where: "tier is not null"
+                    tags: [silver, validity, schema_evolution]
+
+      - name: fact_orders
+        description: "Flattened order events fact table (PK: event_id)."
+        data_tests:
+          - dbt_utils.unique_combination_of_columns:
+              name: silver_fact_orders_composite_order_event_unique
+              combination_of_columns:
+                - order_id
+                - event_id
+              config:
+                severity: error
+                store_failures: true
+                tags: [silver, uniqueness, composite_key, dag_gate]
+
+        columns:
+          - name: event_id
+            description: "Unique order event identifier."
+            data_tests:
+              - not_null:
+                  name: silver_fact_orders_event_id_not_null
+                  config:
+                    severity: error
+                    store_failures: true
+                    tags: [silver, completeness, dag_gate]
+              - unique:
+                  name: silver_fact_orders_event_id_unique
+                  config:
+                    severity: error
+                    store_failures: true
+                    tags: [silver, uniqueness, dag_gate]
+
+          - name: event_time
+            description: "Order event timestamp (Iceberg day partition column)."
+            data_tests:
+              - not_null:
+                  name: silver_fact_orders_event_time_not_null
+                  config:
+                    severity: error
+                    store_failures: true
+                    tags: [silver, completeness, dag_gate]
+
+          - name: order_id
+            description: "Order identifier (warn if multiple events share the same order_id)."
+            data_tests:
+              - not_null:
+                  name: silver_fact_orders_order_id_not_null
+                  config:
+                    severity: error
+                    store_failures: true
+                    tags: [silver, completeness, dag_gate]
+              - unique:
+                  name: silver_fact_orders_order_id_unique_warn
+                  config:
+                    severity: warn
+                    store_failures: true
+                    tags: [silver, uniqueness]
+
+          - name: customer_id
+            description: "Foreign key referencing silver.dim_customer.customer_id."
+            data_tests:
+              - not_null:
+                  name: silver_fact_orders_customer_id_not_null
+                  config:
+                    severity: error
+                    store_failures: true
+                    tags: [silver, completeness, dag_gate]
+              # Full-table referential integrity check (unfiltered so historical customers always match).
+              # For date-windowed DAG gates with rich offending-key context, see
+              # tests/assert_silver_orders_customer_integrity.sql
+              - relationships:
+                  name: silver_fact_orders_customer_id_fk
+                  to: source('silver', 'dim_customer')
+                  field: customer_id
+                  config:
+                    severity: error
+                    store_failures: true
+                    tags: [silver, integrity, relationships, full_audit]
+
+          - name: amount
+            description: "Order monetary amount in DECIMAL(18,2)."
+            data_tests:
+              - not_null:
+                  name: silver_fact_orders_amount_not_null
+                  config:
+                    severity: error
+                    store_failures: true
+                    tags: [silver, completeness, financial, dag_gate]
+              - value_in_range:
+                  name: silver_fact_orders_amount_non_negative
+                  min_value: 0
+                  config:
+                    severity: error
+                    store_failures: true
+                    tags: [silver, validity, financial, dag_gate]
+
+          - name: items
+            description: "Number of items in the order."
+            data_tests:
+              - not_null:
+                  name: silver_fact_orders_items_not_null
+                  config:
+                    severity: error
+                    store_failures: true
+                    tags: [silver, completeness, financial, dag_gate]
+              - value_in_range:
+                  name: silver_fact_orders_items_non_negative
+                  min_value: 0
+                  config:
+                    severity: error
+                    store_failures: true
+                    tags: [silver, validity, financial, dag_gate]
+              - value_in_range:
+                  name: silver_fact_orders_items_positive_warn
+                  min_value: 1
+                  config:
+                    severity: warn
+                    store_failures: true
+                    tags: [silver, validity, financial]
+
+          - name: status
+            description: "Order lifecycle status."
+            data_tests:
+              - not_null:
+                  name: silver_fact_orders_status_not_null
+                  config:
+                    severity: error
+                    store_failures: true
+                    tags: [silver, completeness, dag_gate]
+              - accepted_values:
+                  name: silver_fact_orders_status_accepted_values
+                  values: ["CREATED", "PAID", "SHIPPED"]
+                  config:
+                    severity: error
+                    store_failures: true
+                    tags: [silver, validity, dag_gate]
+
+          - name: promo_code
+            description: "Optional promo code introduced via schema evolution on 2026-05-10."
+            data_tests:
+              - accepted_values:
+                  name: silver_fact_orders_promo_code_accepted_values
+                  values: ["SUMMER_SALE", "VIP_DEAL"]
+                  config:
+                    severity: warn
+                    store_failures: true
+                    where: "promo_code is not null"
+                    tags: [silver, validity, schema_evolution]

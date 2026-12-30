@@ -1,0 +1,24 @@
+lakehouse_dq:
+  target: dev
+  outputs:
+    # Local execution against Trino port mapped in Docker-compose.yaml (8085:8080)
+    dev:
+      type: trino
+      method: none
+      user: admin
+      host: localhost
+      port: 8085
+      database: iceberg
+      schema: dq_failures
+      threads: 2
+
+    # In-cluster execution from Airflow worker (internal Docker DNS)
+    docker:
+      type: trino
+      method: none
+      user: admin
+      host: trino
+      port: 8080
+      database: iceberg
+      schema: dq_failures
+      threads: 2

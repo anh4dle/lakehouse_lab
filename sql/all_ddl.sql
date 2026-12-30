@@ -129,6 +129,9 @@ CREATE TABLE IF NOT EXISTS iceberg.ops.quarantine_dlq (
 )
 USING iceberg;
 
+-- Schema for dbt store_failures tables (run in Trino)
+CREATE SCHEMA IF NOT EXISTS iceberg.dq_failures;
+
 CREATE TABLE sku_inventory (
     sku_id VARCHAR(20) PRIMARY KEY,
     product_name VARCHAR(100) NOT NULL,
@@ -196,3 +199,6 @@ CREATE TABLE live_stock_status (
     'username' = 'airflow',
     'password' = 'airflow'
 );
+
+
+CREATE SCHEMA IF NOT EXISTS iceberg.dq_failures;

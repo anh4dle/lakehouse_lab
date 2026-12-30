@@ -1,0 +1,19 @@
+version: 2
+
+sources:
+  - name: ops
+    database: iceberg
+    schema: ops
+    description: "Operational monitoring and Dead Letter Queue (DLQ) tables."
+    tables:
+      - name: quarantine_dlq
+        description: "Malformed records routed by Spark pipeline_runner.py during validation."
+        columns:
+          - name: pipeline_string
+            description: "Name of the pipeline that quarantined the record."
+          - name: raw_payload
+            description: "JSON serialization of the offending record."
+          - name: _error_reason
+            description: "Reason recorded for quarantine."
+          - name: _quarantine_timestamp
+            description: "UTC timestamp when the record was quarantined."

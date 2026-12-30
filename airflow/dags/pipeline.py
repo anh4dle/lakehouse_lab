@@ -1,6 +1,7 @@
 from datetime import datetime, timedelta
 from airflow import DAG
 from airflow.providers.apache.spark.operators.spark_submit import SparkSubmitOperator
+from airflow.operators.bash import BashOperator
 from airflow.operators.python import PythonOperator
 from src.pipelines.mock_data_generator_v2 import main as generate_data
 
@@ -30,6 +31,14 @@ spark_common_args = {
         "spark.executorEnv.MALLOC_ARENA_MAX": "2",
     },
 }
+
+DBT_CMD = "/opt/dbt_venv/bin/dbt"
+DBT_DIR_FLAGS = "--project-dir /opt/airflow/dbt_project --profiles-dir /opt/airflow/dbt_project"
+DBT_FLAGS = f"{DBT_DIR_FLAGS} --target docker"
+DBT_ENSURE_DEPS = (
+    f"[ -d /opt/airflow/dbt_project/dbt_packages/dbt_utils ] "
+    f"|| {DBT_CMD} deps {DBT_DIR_FLAGS}"
+)
 
 with DAG(
     dag_id="lakehouse_pipeline",
@@ -62,4 +71,27 @@ with DAG(
         **spark_common_args,
     )
 
-    source_to_raw >> raw_to_bronze >> bronze_to_silver >> silver_to_gold
+    dbt_test_silver = BashOperator(
+        task_id="dbt_test_silver",
+        bash_command=(
+            f"{DBT_ENSURE_DEPS} && "
+            f'{DBT_CMD} test {DBT_FLAGS} --select "tag:silver,tag:dag_gate"'
+        ),
+    )
+
+    dbt_test_gold = BashOperator(
+        task_id="dbt_test_gold",
+        bash_command=(
+            f"{DBT_ENSURE_DEPS} && "
+            f'{DBT_CMD} test {DBT_FLAGS} --select "tag:gold,tag:dag_gate tag:dlq"'
+        ),
+    )
+
+    (
+        source_to_raw
+        >> raw_to_bronze
+        >> bronze_to_silver
+        >> dbt_test_silver
+        >> silver_to_gold
+        >> dbt_test_gold
+    )
